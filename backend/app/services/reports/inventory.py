@@ -396,7 +396,14 @@ ITEM_VALUE_COLUMNS = [
 
 
 def item_value(
-    db: Session, store_id: UUID, item_type: ItemType, sort: str, *, q: str | None = None
+    db: Session,
+    store_id: UUID,
+    item_type: ItemType,
+    sort: str,
+    *,
+    q: str | None = None,
+    supplier_id: UUID | None = None,
+    invoice_id: UUID | None = None,
 ) -> ReportTable:
     """Current stock by batch, so expiry and each consignment's price stay explicit."""
     query = (
@@ -424,7 +431,9 @@ def item_value(
             db.query(
                 PurchaseItem.batch_id,
                 PurchaseInvoice.id,
+                PurchaseInvoice.supplier_id,
                 PurchaseInvoice.supplier_invoice_no,
+                PurchaseInvoice.doc_number,
                 Supplier.name,
             )
             .join(PurchaseInvoice, PurchaseItem.purchase_invoice_id == PurchaseInvoice.id)
@@ -436,12 +445,14 @@ def item_value(
             .order_by(PurchaseItem.created_at, PurchaseItem.id)
             .all()
         )
-        for batch_id, invoice_id, invoice_no, supplier_name in source_rows:
+        for batch_id, source_id, source_supplier_id, invoice_no, doc_number, supplier_name in source_rows:
             source_invoices.setdefault(
                 batch_id,
                 {
-                    "id": str(invoice_id),
+                    "id": str(source_id),
+                    "supplier_id": str(source_supplier_id),
                     "supplier_invoice_no": invoice_no,
+                    "doc_number": doc_number,
                     "supplier_name": supplier_name,
                 },
             )
@@ -456,7 +467,9 @@ def item_value(
         assigned_rows = (
             db.query(
                 PurchaseInvoice.id,
+                PurchaseInvoice.supplier_id,
                 PurchaseInvoice.supplier_invoice_no,
+                PurchaseInvoice.doc_number,
                 Supplier.name,
             )
             .join(Supplier, PurchaseInvoice.supplier_id == Supplier.id)
@@ -467,11 +480,14 @@ def item_value(
             .all()
         )
         assigned_invoices = {
-            invoice_id: {
+            assigned_id: {
+                "id": str(assigned_id),
+                "supplier_id": str(assigned_supplier_id),
                 "supplier_invoice_no": invoice_no,
+                "doc_number": doc_number,
                 "supplier_name": supplier_name,
             }
-            for invoice_id, invoice_no, supplier_name in assigned_rows
+            for assigned_id, assigned_supplier_id, invoice_no, doc_number, supplier_name in assigned_rows
         }
 
     rows = []
@@ -492,8 +508,11 @@ def item_value(
                     else None
                 ),
                 "source_invoice_id": source.get("id") if source else None,
+                "supplier_id": displayed_invoice.get("supplier_id"),
+                "supplier_invoice_id": displayed_invoice.get("id"),
                 "supplier_name": displayed_invoice.get("supplier_name", ""),
                 "supplier_invoice_no": displayed_invoice.get("supplier_invoice_no", ""),
+                "supplier_doc_number": displayed_invoice.get("doc_number", ""),
                 "batch_no": batch.batch_no,
                 "expiry_date": batch.expiry_date.isoformat() if batch.has_expiry else "",
                 "stock_units": qty(batch.qty_available_units),
@@ -504,6 +523,28 @@ def item_value(
                 "units_per_pack": batch.units_per_pack,
             }
         )
+
+    supplier_options = {
+        row["supplier_id"]: {"id": row["supplier_id"], "name": row["supplier_name"]}
+        for row in rows
+        if row["supplier_id"]
+    }
+    invoice_options = {
+        row["supplier_invoice_id"]: {
+            "id": row["supplier_invoice_id"],
+            "supplier_id": row["supplier_id"],
+            "supplier_name": row["supplier_name"],
+            "supplier_invoice_no": row["supplier_invoice_no"],
+            "doc_number": row["supplier_doc_number"],
+        }
+        for row in rows
+        if row["supplier_invoice_id"]
+    }
+    if supplier_id is not None:
+        rows = [row for row in rows if row["supplier_id"] == str(supplier_id)]
+    if invoice_id is not None:
+        rows = [row for row in rows if row["supplier_invoice_id"] == str(invoice_id)]
+
     rows.sort(
         key=lambda row: (
             row["item_name"].casefold(),
@@ -525,6 +566,16 @@ def item_value(
             "as_at": business_date().isoformat(),
             "item_type": item_type.value,
             "batch_count": len(rows),
+            "supplier_options": sorted(
+                supplier_options.values(), key=lambda option: option["name"].casefold()
+            ),
+            "invoice_options": sorted(
+                invoice_options.values(),
+                key=lambda option: (
+                    option["supplier_name"].casefold(),
+                    option["supplier_invoice_no"].casefold(),
+                ),
+            ),
         },
     )
 

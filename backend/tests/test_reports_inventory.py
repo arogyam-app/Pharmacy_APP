@@ -352,6 +352,48 @@ def test_inventory_value_invoice_attribution_can_move_to_another_supplier(
     assert row_after["supplier_name"] == "Correct Distributor"
     assert row_after["supplier_invoice_no"] == "RIGHT-REF"
 
+    supplier_filtered = client.get(
+        endpoint,
+        params={
+            "item_type": "MEDICINE",
+            "q": "Invoicefixol",
+            "supplier_id": corrected_supplier["id"],
+        },
+        headers=admin_headers,
+    ).json()
+    assert supplier_filtered["total"] == 1
+    assert supplier_filtered["rows"][0]["batch_id"] == row["batch_id"]
+
+    invoice_filtered = client.get(
+        endpoint,
+        params={
+            "item_type": "MEDICINE",
+            "q": "Invoicefixol",
+            "invoice_id": corrected_invoice["id"],
+        },
+        headers=admin_headers,
+    ).json()
+    assert invoice_filtered["total"] == 1
+
+    export = client.get(
+        endpoint,
+        params={
+            "item_type": "MEDICINE",
+            "q": "Invoicefixol",
+            "supplier_id": corrected_supplier["id"],
+            "format": "xlsx",
+        },
+        headers=admin_headers,
+    )
+    assert export.status_code == 200
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(BytesIO(export.content), read_only=True, data_only=True)
+    assert workbook.active.max_row == 6
+    assert workbook.active.cell(row=5, column=1).value == "Invoicefixol"
+    workbook.close()
+
     unchanged_source = db.get(PurchaseInvoice, UUID(original_invoice["id"]))
     unchanged_target = db.get(PurchaseInvoice, UUID(corrected_invoice["id"]))
     assert unchanged_source.supplier_invoice_no == "WRONG-REF"

@@ -201,10 +201,20 @@ def inventory_item_value(
     page_size: int = Query(25, ge=1, le=200),
     sort: Literal["name_asc", "name_desc"] = "name_asc",
     q: str | None = Query(None, max_length=200),
+    supplier_id: UUID | None = None,
+    invoice_id: UUID | None = None,
     format: ReportFormat = FormatQuery,
 ):
     """Per-batch current inventory value at purchase cost, medicine or general."""
-    table = inventory_reports.item_value(db, user.store_id, item_type, sort, q=q)
+    table = inventory_reports.item_value(
+        db,
+        user.store_id,
+        item_type,
+        sort,
+        q=q,
+        supplier_id=supplier_id,
+        invoice_id=invoice_id,
+    )
     if format == "xlsx":
         content = xlsx_table(
             [(column.key, column.label, column.type) for column in table.columns],
@@ -242,6 +252,8 @@ def inventory_item_value(
         "total": count,
         "batch_count": table.meta["batch_count"],
         "total_value": table.totals["cost_value"],
+        "supplier_options": table.meta["supplier_options"],
+        "invoice_options": table.meta["invoice_options"],
         "rows": table.rows[start : start + page_size],
     }
 
