@@ -18,7 +18,14 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
-from app.core.deps import require_permission, CurrentSettings, CurrentUser, DbSession, get_store_settings
+from app.core.deps import (
+    AdminUser,
+    require_permission,
+    CurrentSettings,
+    CurrentUser,
+    DbSession,
+    get_store_settings,
+)
 from app.core.exceptions import ConflictError, NotFoundError
 from app.db.types import quantize_money, quantize_qty
 from app.models.catalog import Composition, Medicine
@@ -31,6 +38,7 @@ from app.models.enums import (
 )
 from app.models.user import User
 from app.models.inventory import Batch, StockLedger
+from app.models.purchase import PurchaseInvoice
 from app.schemas.catalog import DeleteResult
 from app.schemas.common import Page, PageParams
 from app.schemas.inventory import (
@@ -38,11 +46,12 @@ from app.schemas.inventory import (
     BatchCreate,
     BatchPublic,
     BatchUpdate,
+    InventoryValueBatchUpdate,
     MedicineStockRow,
     StockAdjustment,
     StockLedgerEntry,
 )
-from app.services import audit, inventory
+from app.services import audit, catalog, inventory
 from app.utils.clock import business_date, utc_iso
 
 #: Admin *and* still holding Inventory. Batch reads answer to the counter
@@ -75,6 +84,7 @@ AUDIT_FIELDS = [
     "best_before_months", "qty_received_units",
     "qty_available_units", "mrp_per_pack", "cost_per_pack", "gst_rate",
     "default_discount_pct", "max_discount_pct", "is_blocked",
+    "assigned_purchase_invoice_id",
 ]
 
 
@@ -398,6 +408,141 @@ def update_batch(
     return _serialise(
         batch, settings, as_admin=admin.is_admin, medicine_name=medicine.brand_name
     )
+
+
+@router.patch("/batches/{batch_id}/value", response_model=BatchAdmin)
+def edit_inventory_value_batch(
+    batch_id: UUID,
+    payload: InventoryValueBatchUpdate,
+    request: Request,
+    admin: AdminUser,
+    db: DbSession,
+):
+    """Edit a cost-valuation row while preserving catalogue and stock history."""
+    batch = db.get(Batch, batch_id)
+    if batch is None or batch.store_id != admin.store_id:
+        raise NotFoundError("Batch not found.")
+    medicine = db.get(Medicine, batch.medicine_id)
+    if medicine is None or medicine.store_id != admin.store_id:
+        raise NotFoundError("Item not found.")
+
+    changes = payload.model_dump(exclude_unset=True)
+    new_name = changes.get("brand_name") or medicine.brand_name
+    new_pack = changes.get("pack_label") or medicine.pack_label
+    medicine_changed = new_name != medicine.brand_name or new_pack != medicine.pack_label
+    if medicine_changed:
+        duplicate = (
+            db.query(Medicine.id)
+            .filter(
+                Medicine.store_id == admin.store_id,
+                Medicine.brand_name == new_name,
+                Medicine.manufacturer_id == medicine.manufacturer_id,
+                Medicine.pack_label == new_pack,
+                Medicine.id != medicine.id,
+            )
+            .first()
+        )
+        if duplicate:
+            raise ConflictError("An item with that name, manufacturer and pack already exists.")
+
+    desired_qty = (
+        quantize_qty(changes["qty_available_units"])
+        if changes.get("qty_available_units") is not None
+        else batch.qty_available_units
+    )
+    if changes.get("cost_value") is not None and desired_qty == 0 and changes["cost_value"] != 0:
+        raise ConflictError("Value at cost must be zero when stock on hand is zero.")
+
+    medicine_before = audit.snapshot(medicine, ["id", "brand_name", "pack_label"])
+    batch_before = audit.snapshot(batch, AUDIT_FIELDS)
+    medicine_updated = False
+    batch_updated = False
+
+    if medicine_changed:
+        medicine.brand_name = new_name
+        medicine.pack_label = new_pack
+        medicine.updated_by_id = admin.id
+        catalog.refresh_search_text(db, medicine)
+        medicine_updated = True
+
+    if changes.get("cost_value") is not None:
+        cost_value = quantize_money(changes["cost_value"])
+        cost_per_pack = (
+            quantize_money(cost_value * Decimal(batch.units_per_pack) / desired_qty)
+            if desired_qty > 0
+            else Decimal("0.00")
+        )
+        batch.cost_per_pack = cost_per_pack
+        batch.unit_cost = inventory.unit_price_from_pack(cost_per_pack, batch.units_per_pack)
+        batch_updated = True
+
+    if changes.get("mrp_per_pack") is not None:
+        batch.mrp_per_pack = changes["mrp_per_pack"]
+        batch.unit_mrp = inventory.unit_price_from_pack(batch.mrp_per_pack, batch.units_per_pack)
+        batch_updated = True
+
+    if "assigned_purchase_invoice_id" in changes:
+        invoice_id = changes["assigned_purchase_invoice_id"]
+        if invoice_id is not None:
+            invoice = (
+                db.query(PurchaseInvoice)
+                .filter(
+                    PurchaseInvoice.id == invoice_id,
+                    PurchaseInvoice.store_id == admin.store_id,
+                    PurchaseInvoice.is_cancelled.is_(False),
+                )
+                .first()
+            )
+            if invoice is None:
+                raise NotFoundError("An active purchase invoice in this store was not found.")
+        if batch.assigned_purchase_invoice_id != invoice_id:
+            batch.assigned_purchase_invoice_id = invoice_id
+            batch_updated = True
+
+    if desired_qty != batch.qty_available_units:
+        delta = desired_qty - batch.qty_available_units
+        inventory.post_movement(
+            db,
+            batch=batch,
+            movement_type=(
+                MovementType.ADJUSTMENT_IN if delta > 0 else MovementType.ADJUSTMENT_OUT
+            ),
+            qty_units_delta=delta,
+            actor_id=admin.id,
+            reference_type=ReferenceType.ADJUSTMENT,
+            reason=changes["reason"],
+        )
+        batch_updated = True
+
+    if medicine_updated:
+        audit.record(
+            db,
+            action=AuditAction.UPDATE,
+            entity_type="Medicine",
+            entity_id=medicine.id,
+            user=admin,
+            before=medicine_before,
+            after=audit.snapshot(medicine, ["id", "brand_name", "pack_label"]),
+            request=request,
+        )
+    if batch_updated:
+        batch.updated_by_id = admin.id
+        audit.record(
+            db,
+            action=AuditAction.UPDATE,
+            entity_type="Batch",
+            entity_id=batch.id,
+            user=admin,
+            before=batch_before,
+            after=audit.snapshot(batch, AUDIT_FIELDS),
+            reason=changes.get("reason"),
+            request=request,
+        )
+
+    db.commit()
+    db.refresh(batch)
+    return _serialise(batch, get_store_settings(db, admin.store_id), as_admin=True,
+                      medicine_name=medicine.brand_name)
 
 
 @router.post("/batches/{batch_id}/adjust", response_model=BatchAdmin | BatchPublic)

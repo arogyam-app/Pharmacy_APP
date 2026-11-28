@@ -6,9 +6,17 @@ scaled-integer column is multiplied in SQL rather than in Python.
 """
 
 from datetime import timedelta
+from uuid import UUID
 
 from app.utils.clock import business_date
-from tests.conftest import API, make_medicine, make_purchase, make_supplier, sell, stocked_medicine
+from tests.conftest import (
+    API,
+    make_medicine,
+    make_purchase,
+    make_supplier,
+    sell,
+    stocked_medicine,
+)
 
 TODAY = business_date()
 
@@ -168,6 +176,220 @@ def test_an_empty_batch_leaves_the_valuation(client, admin_headers):
     assert fetch(client, admin_headers, "/inventory/valuation")["rows"] == []
 
 
+def test_item_value_separates_types_paginates_and_sorts(client, admin_headers):
+    from tests.test_general_items import make_general
+
+    supplier = make_supplier(client, admin_headers)
+    first = make_medicine(client, admin_headers, brand_name="Zedol")
+    second = make_medicine(client, admin_headers, brand_name="Apol")
+    general = make_general(client, admin_headers, brand_name="Soap")
+    make_purchase(
+        client, admin_headers, supplier["id"], first["id"],
+        supplier_invoice_no="INV-1",
+    )
+    make_purchase(
+        client, admin_headers, supplier["id"], second["id"],
+        supplier_invoice_no="INV-2",
+    )
+    make_purchase(
+        client, admin_headers, supplier["id"], general["id"],
+        supplier_invoice_no="INV-3",
+    )
+
+    url = f"{API}/reports/inventory/item-value"
+    page = client.get(
+        url,
+        params={"item_type": "MEDICINE", "page": 1, "page_size": 1},
+        headers=admin_headers,
+    )
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert body["total"] == 2
+    assert body["total_value"] == "2000.00"
+    assert body["rows"][0]["item_name"] == "Apol"
+    assert body["rows"][0]["mrp_per_pack"] == "150.00"
+    assert body["rows"][0]["expiry_date"]
+    assert len(body["rows"]) == 1
+
+    reverse = client.get(
+        url,
+        params={"item_type": "MEDICINE", "sort": "name_desc"},
+        headers=admin_headers,
+    ).json()
+    assert reverse["rows"][0]["item_name"] == "Zedol"
+
+    searched = client.get(
+        url,
+        params={"item_type": "MEDICINE", "q": "apol"},
+        headers=admin_headers,
+    ).json()
+    assert searched["total"] == 1
+    assert searched["rows"][0]["item_name"] == "Apol"
+
+    general_body = client.get(
+        url, params={"item_type": "GENERAL"}, headers=admin_headers
+    ).json()
+    assert general_body["total"] == 1
+    assert general_body["rows"][0]["item_name"] == "Soap"
+
+
+def test_item_value_edit_updates_catalogue_cost_mrp_and_stock_ledger(
+    client, admin_headers, db
+):
+    supplier = make_supplier(client, admin_headers)
+    medicine = make_medicine(client, admin_headers, brand_name="Editol")
+    make_purchase(client, admin_headers, supplier["id"], medicine["id"])
+    value_url = f"{API}/reports/inventory/item-value"
+    row = client.get(
+        value_url, params={"item_type": "MEDICINE"}, headers=admin_headers
+    ).json()["rows"][0]
+
+    response = client.patch(
+        f"{API}/inventory/batches/{row['batch_id']}/value",
+        json={
+            "brand_name": "Renamed Editol",
+            "pack_label": "10 tablet pack",
+            "qty_available_units": "80",
+            "mrp_per_pack": "140.00",
+            "reason": "Physical stock recount",
+        },
+        headers=admin_headers,
+    )
+    assert response.status_code == 200, response.text
+
+    result = client.get(
+        value_url,
+        params={"item_type": "MEDICINE", "q": "Renamed Editol"},
+        headers=admin_headers,
+    ).json()
+    updated = result["rows"][0]
+    assert updated["item_name"] == "Renamed Editol"
+    assert updated["pack"] == "10 tablet pack"
+    assert updated["stock_units"] == "80.000"
+    assert updated["cost_value"] == "800.00"
+    assert updated["mrp_per_pack"] == "140.00"
+
+    cost_edit = client.patch(
+        f"{API}/inventory/batches/{row['batch_id']}/value",
+        json={"cost_value": "640.00"},
+        headers=admin_headers,
+    )
+    assert cost_edit.status_code == 200, cost_edit.text
+    updated = client.get(
+        value_url,
+        params={"item_type": "MEDICINE", "q": "Renamed Editol"},
+        headers=admin_headers,
+    ).json()["rows"][0]
+    assert updated["cost_value"] == "640.00"
+
+    from app.models.inventory import StockLedger
+
+    adjustment = (
+        db.query(StockLedger)
+        .filter(
+            StockLedger.batch_id == UUID(row["batch_id"]),
+            StockLedger.movement_type == "ADJUSTMENT_OUT",
+            StockLedger.reason == "Physical stock recount",
+        )
+        .one()
+    )
+    assert adjustment.movement_type == "ADJUSTMENT_OUT"
+    assert adjustment.qty_units_delta == -20
+    assert adjustment.reason == "Physical stock recount"
+
+
+def test_inventory_value_invoice_attribution_can_move_to_another_supplier(
+    client, admin_headers, db
+):
+    from app.models.purchase import PurchaseInvoice
+
+    original_supplier = make_supplier(client, admin_headers, name="Original Distributor")
+    corrected_supplier = make_supplier(client, admin_headers, name="Correct Distributor")
+    item = make_medicine(client, admin_headers, brand_name="Invoicefixol")
+    other_item = make_medicine(client, admin_headers, brand_name="Otherol")
+    original_invoice = make_purchase(
+        client,
+        admin_headers,
+        original_supplier["id"],
+        item["id"],
+        supplier_invoice_no="WRONG-REF",
+    )
+    corrected_invoice = make_purchase(
+        client,
+        admin_headers,
+        corrected_supplier["id"],
+        other_item["id"],
+        supplier_invoice_no="RIGHT-REF",
+    )
+
+    endpoint = f"{API}/reports/inventory/item-value"
+    row = client.get(
+        endpoint, params={"item_type": "MEDICINE", "q": "Invoicefixol"},
+        headers=admin_headers,
+    ).json()["rows"][0]
+    assert row["supplier_name"] == "Original Distributor"
+    assert row["supplier_invoice_no"] == "WRONG-REF"
+
+    options = client.get(
+        f"{API}/reports/inventory/purchase-invoices",
+        params={"q": "Correct Distributor"},
+        headers=admin_headers,
+    )
+    assert options.status_code == 200
+    assert any(option["id"] == corrected_invoice["id"] for option in options.json())
+
+    updated = client.patch(
+        f"{API}/inventory/batches/{row['batch_id']}/value",
+        json={"assigned_purchase_invoice_id": corrected_invoice["id"]},
+        headers=admin_headers,
+    )
+    assert updated.status_code == 200, updated.text
+
+    row_after = client.get(
+        endpoint, params={"item_type": "MEDICINE", "q": "Invoicefixol"},
+        headers=admin_headers,
+    ).json()["rows"][0]
+    assert row_after["supplier_name"] == "Correct Distributor"
+    assert row_after["supplier_invoice_no"] == "RIGHT-REF"
+
+    unchanged_source = db.get(PurchaseInvoice, UUID(original_invoice["id"]))
+    unchanged_target = db.get(PurchaseInvoice, UUID(corrected_invoice["id"]))
+    assert unchanged_source.supplier_invoice_no == "WRONG-REF"
+    assert unchanged_source.supplier_id == UUID(original_supplier["id"])
+    assert unchanged_target.supplier_invoice_no == "RIGHT-REF"
+    assert unchanged_target.supplier_id == UUID(corrected_supplier["id"])
+
+
+def test_item_value_excel_download_contains_complete_category(client, admin_headers):
+    supplier = make_supplier(client, admin_headers)
+    first = make_medicine(client, admin_headers, brand_name="Excelol", pack_size="1")
+    second = make_medicine(client, admin_headers, brand_name="Sheetol", pack_size="1")
+    make_purchase(
+        client, admin_headers, supplier["id"], first["id"], supplier_invoice_no="XLS-1"
+    )
+    make_purchase(
+        client, admin_headers, supplier["id"], second["id"], supplier_invoice_no="XLS-2"
+    )
+    response = client.get(
+        f"{API}/reports/inventory/item-value",
+        params={"item_type": "MEDICINE", "page_size": 1, "format": "xlsx"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert response.content.startswith(b"PK")
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(BytesIO(response.content), read_only=True, data_only=True)
+    sheet = workbook.active
+    assert sheet.max_row == 7
+    assert {sheet.cell(row=row, column=1).value for row in (5, 6)} == {"Excelol", "Sheetol"}
+    workbook.close()
+
+
 # --- expiry ageing -------------------------------------------------------
 
 
@@ -224,3 +446,15 @@ def test_ageing_of_an_empty_shelf_is_all_zeroes(client, admin_headers):
 def test_a_sales_executive_cannot_read_stock_valuation(client, sales_headers):
     response = client.get(f"{API}/reports/inventory/valuation", headers=sales_headers)
     assert response.status_code == 403
+    item_value = client.get(
+        f"{API}/reports/inventory/item-value",
+        params={"item_type": "MEDICINE"},
+        headers=sales_headers,
+    )
+    assert item_value.status_code == 403
+    edit = client.patch(
+        f"{API}/inventory/batches/{UUID(int=1)}/value",
+        json={"brand_name": "No access"},
+        headers=sales_headers,
+    )
+    assert edit.status_code == 403

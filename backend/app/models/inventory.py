@@ -124,6 +124,11 @@ class Batch(PKMixin, TimestampMixin, ActorMixin, Base):
     supplier_id: Mapped[UUID | None] = mapped_column(
         UUIDPK(), ForeignKey("suppliers.id"), index=True
     )
+    # Optional inventory-screen correction. Posted purchase lines and invoice
+    # totals remain unchanged; NULL means use the original source invoice.
+    assigned_purchase_invoice_id: Mapped[UUID | None] = mapped_column(
+        UUIDPK(), ForeignKey("purchase_invoices.id"), index=True
+    )
 
     is_blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     block_reason: Mapped[str | None] = mapped_column(String(200))

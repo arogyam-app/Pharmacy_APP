@@ -27,7 +27,10 @@ from sqlalchemy.orm import Session
 
 from app.db.types import quantize_money
 from app.models.catalog import Manufacturer, Medicine
+from app.models.enums import ItemType
 from app.models.inventory import Batch
+from app.models.party import Supplier
+from app.models.purchase import PurchaseInvoice, PurchaseItem
 from app.models.sale import Sale, SaleItem
 from app.services.reports import (
     Column,
@@ -375,6 +378,153 @@ def valuation(db: Session, store_id: UUID) -> ReportTable:
             "as_at": business_date().isoformat(),
             "batch_count": len(rows),
             "batches_without_cost": without_cost,
+        },
+    )
+
+
+ITEM_VALUE_COLUMNS = [
+    Column("item_name", "Item", ColumnType.TEXT),
+    Column("pack", "Pack", ColumnType.TEXT),
+    Column("supplier_name", "Supplier", ColumnType.TEXT),
+    Column("supplier_invoice_no", "Supplier invoice", ColumnType.TEXT),
+    Column("batch_no", "Batch", ColumnType.TEXT),
+    Column("expiry_date", "Expiry date", ColumnType.DATE),
+    Column("stock_units", "Stock on hand", ColumnType.QTY),
+    Column("cost_value", "Value at cost", ColumnType.MONEY),
+    Column("mrp_per_pack", "MRP / pack", ColumnType.MONEY),
+]
+
+
+def item_value(
+    db: Session, store_id: UUID, item_type: ItemType, sort: str, *, q: str | None = None
+) -> ReportTable:
+    """Current stock by batch, so expiry and each consignment's price stay explicit."""
+    query = (
+        db.query(Batch, Medicine)
+        .join(Medicine, Batch.medicine_id == Medicine.id)
+        .filter(
+            Batch.store_id == store_id,
+            Batch.qty_available_units > 0,
+            Medicine.store_id == store_id,
+            Medicine.item_type == item_type.value,
+        )
+    )
+    if q and q.strip():
+        query = query.filter(Medicine.brand_name.ilike(f"%{q.strip()}%"))
+
+    batches = (
+        query
+        .all()
+    )
+
+    batch_ids = [batch.id for batch, _medicine in batches]
+    source_invoices = {}
+    if batch_ids:
+        source_rows = (
+            db.query(
+                PurchaseItem.batch_id,
+                PurchaseInvoice.id,
+                PurchaseInvoice.supplier_invoice_no,
+                Supplier.name,
+            )
+            .join(PurchaseInvoice, PurchaseItem.purchase_invoice_id == PurchaseInvoice.id)
+            .join(Supplier, PurchaseInvoice.supplier_id == Supplier.id)
+            .filter(
+                PurchaseItem.batch_id.in_(batch_ids),
+                PurchaseInvoice.store_id == store_id,
+            )
+            .order_by(PurchaseItem.created_at, PurchaseItem.id)
+            .all()
+        )
+        for batch_id, invoice_id, invoice_no, supplier_name in source_rows:
+            source_invoices.setdefault(
+                batch_id,
+                {
+                    "id": str(invoice_id),
+                    "supplier_invoice_no": invoice_no,
+                    "supplier_name": supplier_name,
+                },
+            )
+
+    assigned_ids = {
+        batch.assigned_purchase_invoice_id
+        for batch, _medicine in batches
+        if batch.assigned_purchase_invoice_id is not None
+    }
+    assigned_invoices = {}
+    if assigned_ids:
+        assigned_rows = (
+            db.query(
+                PurchaseInvoice.id,
+                PurchaseInvoice.supplier_invoice_no,
+                Supplier.name,
+            )
+            .join(Supplier, PurchaseInvoice.supplier_id == Supplier.id)
+            .filter(
+                PurchaseInvoice.id.in_(assigned_ids),
+                PurchaseInvoice.store_id == store_id,
+            )
+            .all()
+        )
+        assigned_invoices = {
+            invoice_id: {
+                "supplier_invoice_no": invoice_no,
+                "supplier_name": supplier_name,
+            }
+            for invoice_id, invoice_no, supplier_name in assigned_rows
+        }
+
+    rows = []
+    for batch, medicine in batches:
+        source = source_invoices.get(batch.id)
+        assigned = assigned_invoices.get(batch.assigned_purchase_invoice_id)
+        displayed_invoice = assigned or source or {}
+        rows.append(
+            {
+                "batch_id": str(batch.id),
+                "medicine_id": str(medicine.id),
+                "item_type": medicine.item_type,
+                "item_name": medicine.brand_name,
+                "pack": medicine.pack_label or "",
+                "assigned_purchase_invoice_id": (
+                    str(batch.assigned_purchase_invoice_id)
+                    if batch.assigned_purchase_invoice_id
+                    else None
+                ),
+                "source_invoice_id": source.get("id") if source else None,
+                "supplier_name": displayed_invoice.get("supplier_name", ""),
+                "supplier_invoice_no": displayed_invoice.get("supplier_invoice_no", ""),
+                "batch_no": batch.batch_no,
+                "expiry_date": batch.expiry_date.isoformat() if batch.has_expiry else "",
+                "stock_units": qty(batch.qty_available_units),
+                "cost_value": money(
+                    quantize_money(batch.qty_available_units * (batch.unit_cost or ZERO))
+                ),
+                "mrp_per_pack": money(batch.mrp_per_pack),
+                "units_per_pack": batch.units_per_pack,
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            row["item_name"].casefold(),
+            row["pack"].casefold(),
+            row["expiry_date"] or "9999-12-31",
+            row["batch_no"].casefold(),
+        )
+    )
+    if sort == "name_desc":
+        rows.reverse()
+
+    return ReportTable(
+        key=f"inventory_{item_type.value.lower()}_value",
+        title=f"{item_type.value.title()} inventory value at cost",
+        columns=ITEM_VALUE_COLUMNS,
+        rows=rows,
+        totals=sum_columns(rows, money_keys=["cost_value"]),
+        meta={
+            "as_at": business_date().isoformat(),
+            "item_type": item_type.value,
+            "batch_count": len(rows),
         },
     )
 

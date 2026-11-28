@@ -13,10 +13,15 @@ route, not a hidden menu item (CLAUDE.md rule 4).
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Query
+from sqlalchemy import or_
 
 from app.core.deps import AdminUser, DbSession
+from app.models.enums import ItemType
+from app.models.party import Supplier
+from app.models.purchase import PurchaseInvoice
 from app.schemas.report import ReportFormat, ReportOut, ReportRange
 from app.services.reports import NUMERIC_TYPES, ReportTable
 from app.services.reports import business, gst
@@ -185,6 +190,125 @@ def inventory_valuation(
 ):
     """Batch-wise stock at cost and at MRP. As at today — see `meta.as_at`."""
     return render(inventory_reports.valuation(db, user.store_id), date_range, format)
+
+
+@router.get("/inventory/item-value", response_model=None)
+def inventory_item_value(
+    user: AdminUser,
+    db: DbSession,
+    item_type: ItemType,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=200),
+    sort: Literal["name_asc", "name_desc"] = "name_asc",
+    q: str | None = Query(None, max_length=200),
+    format: ReportFormat = FormatQuery,
+):
+    """Per-batch current inventory value at purchase cost, medicine or general."""
+    table = inventory_reports.item_value(db, user.store_id, item_type, sort, q=q)
+    if format == "xlsx":
+        content = xlsx_table(
+            [(column.key, column.label, column.type) for column in table.columns],
+            table.rows,
+            title=table.title,
+            subtitle=f"Stock as at {table.meta['as_at']}",
+            totals=table.totals,
+            numeric_types=NUMERIC_TYPES,
+        )
+        filename = f"{item_type.value.lower()}-inventory-value-{table.meta['as_at']}.xlsx"
+        return xlsx_response(content, filename)
+    if format == "csv":
+        def rows():
+            for row in table.rows:
+                yield [row.get(column.key) for column in table.columns]
+            totals = dict(table.totals or {})
+            totals.setdefault(table.columns[0].key, "Total")
+            yield [totals.get(column.key) for column in table.columns]
+
+        filename = f"{item_type.value.lower()}-inventory-value-{table.meta['as_at']}.csv"
+        return csv_response(
+            filename=filename,
+            header=[column.label for column in table.columns],
+            rows=rows(),
+        )
+
+    count = len(table.rows)
+    start = (page - 1) * page_size
+    return {
+        "title": table.title,
+        "item_type": item_type.value,
+        "as_at": table.meta["as_at"],
+        "page": page,
+        "page_size": page_size,
+        "total": count,
+        "batch_count": table.meta["batch_count"],
+        "total_value": table.totals["cost_value"],
+        "rows": table.rows[start : start + page_size],
+    }
+
+
+@router.get("/inventory/purchase-invoices", response_model=None)
+def inventory_purchase_invoice_options(
+    user: AdminUser,
+    db: DbSession,
+    q: str | None = Query(None, max_length=200),
+    selected_id: UUID | None = None,
+    limit: int = Query(50, ge=1, le=100),
+):
+    """Search active store invoices for inventory attribution corrections."""
+    query = (
+        db.query(
+            PurchaseInvoice.id,
+            PurchaseInvoice.supplier_invoice_no,
+            PurchaseInvoice.doc_number,
+            Supplier.name.label("supplier_name"),
+        )
+        .join(Supplier, PurchaseInvoice.supplier_id == Supplier.id)
+        .filter(
+            PurchaseInvoice.store_id == user.store_id,
+            PurchaseInvoice.is_cancelled.is_(False),
+        )
+    )
+    if q and q.strip():
+        needle = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                PurchaseInvoice.supplier_invoice_no.ilike(needle),
+                PurchaseInvoice.doc_number.ilike(needle),
+                Supplier.name.ilike(needle),
+            )
+        )
+    rows = (
+        query.order_by(PurchaseInvoice.received_date.desc(), PurchaseInvoice.id.desc())
+        .limit(limit)
+        .all()
+    )
+    if selected_id is not None and all(row.id != selected_id for row in rows):
+        selected = (
+            db.query(
+                PurchaseInvoice.id,
+                PurchaseInvoice.supplier_invoice_no,
+                PurchaseInvoice.doc_number,
+                Supplier.name.label("supplier_name"),
+            )
+            .join(Supplier, PurchaseInvoice.supplier_id == Supplier.id)
+            .filter(
+                PurchaseInvoice.id == selected_id,
+                PurchaseInvoice.store_id == user.store_id,
+                PurchaseInvoice.is_cancelled.is_(False),
+            )
+            .first()
+        )
+        if selected is not None:
+            rows.append(selected)
+    return [
+        {
+            "id": str(row.id),
+            "supplier_invoice_no": row.supplier_invoice_no,
+            "doc_number": row.doc_number,
+            "supplier_name": row.supplier_name,
+        }
+        for row in rows
+    ]
 
 
 @router.get("/inventory/expiry-ageing", response_model=None)

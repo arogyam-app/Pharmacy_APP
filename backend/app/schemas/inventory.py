@@ -81,6 +81,22 @@ class BatchUpdate(BaseModel):
     block_reason: str | None = Field(default=None, max_length=200)
 
 
+class InventoryValueBatchUpdate(BaseModel):
+    brand_name: str | None = Field(default=None, min_length=1, max_length=200)
+    pack_label: str | None = Field(default=None, min_length=1, max_length=60)
+    qty_available_units: Decimal | None = Field(default=None, ge=0, le=1000000000)
+    cost_value: Decimal | None = Field(default=None, ge=0, le=999999999)
+    mrp_per_pack: Decimal | None = Field(default=None, gt=0, le=9999999)
+    assigned_purchase_invoice_id: UUID | None = None
+    reason: str | None = Field(default=None, min_length=3, max_length=200)
+
+    @model_validator(mode="after")
+    def _stock_change_needs_reason(self) -> "InventoryValueBatchUpdate":
+        if self.qty_available_units is not None and not self.reason:
+            raise ValueError("A stock quantity change needs a reason.")
+        return self
+
+
 class StockAdjustment(BaseModel):
     """A signed correction. Positive adds units, negative removes them."""
 
