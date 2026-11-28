@@ -3,6 +3,8 @@
 The rule is one line — *role policy, unless an admin said otherwise* — and
 everything here exists to keep it that way:
 
+Date: 28Nov 2026
+
     effective = default_permissions(role) with each override applied on top
 
 Nothing caches the result on the user row. A cached copy would drift the
