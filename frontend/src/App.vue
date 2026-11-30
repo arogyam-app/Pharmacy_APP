@@ -81,6 +81,7 @@ const navGroups = computed(() => {
       items: [
         { label: 'Approvals', to: '/admin/approvals', ready: true, need: ['sales:approve_void'] },
         { label: 'Reports', to: '/reports', ready: true, need: ['reports:view'] },
+        { label: 'Inventory value', to: '/reports/inventory-value', ready: true, need: ['reports:view'] },
         { label: 'Users', to: '/admin/users', ready: true, need: ['users:manage'] },
         { label: 'Settings', to: '/admin/settings', ready: true, need: ['settings:manage'] },
       ],

@@ -1,0 +1,7 @@
+﻿[2026-11-29T01:26:26] ==========================================================
+[2026-11-29T01:26:26] starting on 127.0.0.1:8000 with 2 worker(s)
+[2026-11-29T01:26:28] applying migrations
+    INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+    INFO  [alembic.runtime.migration] Will assume transactional DDL.
+[2026-11-29T01:26:34] migrations ok
+[2026-11-29T01:26:34] handing over to uvicorn (output in uvicorn-20261129-012634.*.log)

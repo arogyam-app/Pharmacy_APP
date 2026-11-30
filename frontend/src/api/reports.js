@@ -16,6 +16,18 @@ export function fetchReport(path, params = {}) {
   return client.get(`/reports${path}`, { params }).then((r) => r.data)
 }
 
+export function fetchInventoryItemValue(params = {}) {
+  return client.get('/reports/inventory/item-value', { params }).then((r) => r.data)
+}
+
+export function searchInventoryPurchaseInvoices(q = '', selectedId = '') {
+  return client
+    .get('/reports/inventory/purchase-invoices', {
+      params: { q: q || undefined, selected_id: selectedId || undefined },
+    })
+    .then((r) => r.data)
+}
+
 /**
  * Save a report as CSV or XLSX.
  *
@@ -31,6 +43,31 @@ export async function downloadReport(path, params, format, filename) {
   const link = document.createElement('a')
   link.href = url
   link.download = `${filename}.${format}`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+export async function downloadInventoryItemValue(
+  itemType,
+  q = '',
+  sort = 'name_asc',
+  filters = {},
+) {
+  const response = await client.get('/reports/inventory/item-value', {
+    params: {
+      item_type: itemType,
+      q: q || undefined,
+      sort,
+      supplier_id: filters.supplierId || undefined,
+      invoice_id: filters.invoiceId || undefined,
+      format: 'xlsx',
+    },
+    responseType: 'blob',
+  })
+  const url = URL.createObjectURL(response.data)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${itemType.toLowerCase()}-inventory-value.xlsx`
   link.click()
   URL.revokeObjectURL(url)
 }

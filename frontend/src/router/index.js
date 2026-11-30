@@ -211,6 +211,12 @@ const routes = [
     meta: { title: 'Reports', adminOnly: true, permissions: ['reports:view'] },
   },
   {
+    path: '/reports/inventory-value',
+    name: 'inventory-value',
+    component: () => import('@/views/InventoryValueView.vue'),
+    meta: { title: 'Inventory value', adminOnly: true, permissions: ['reports:view'] },
+  },
+  {
     path: '/:pathMatch(.*)*',
     name: 'not-found',
     component: () => import('@/views/NotFoundView.vue'),

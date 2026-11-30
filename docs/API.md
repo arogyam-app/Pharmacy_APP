@@ -175,6 +175,7 @@ Both importers run each row in its own savepoint, so a rejected row is reported 
 | GET | `/inventory/batches?medicine_id=` | S | FEFO-ordered; `include_expired=`, `include_empty=` |
 | POST | `/inventory/batches` | A\* | new batch + opening ledger row; `409 BATCH_EXISTS` on a repeated number *and* expiry. Shelf life is stated one of three ways — see below |
 | PATCH | `/inventory/batches/{id}` | A\* | commercial terms only — expiry, MRP, cost, GST, discount limits, block/unblock. Never quantity |
+| PATCH | `/inventory/batches/{id}/value` | A | admin edit for inventory-value rows: item name/pack, stock, cost value, MRP and optional active supplier-invoice attribution; stock changes require a reason and create a ledger entry; invoice attribution never rewrites posted purchase lines/totals |
 | POST | `/inventory/batches/{id}/adjust` | A\* | `{qty_units_delta, reason}` → signed `ADJUSTMENT_IN`/`ADJUSTMENT_OUT` ledger row. Reason is required (min 3 chars) |
 | DELETE | `/inventory/batches/{id}` | A | only while nothing has been sold from it; `409 BATCH_HAS_MOVEMENTS` otherwise |
 | GET | `/inventory/ledger?batch_id=&medicine_id=` | A | append-only movement history |
@@ -259,7 +260,7 @@ Credit-note redemption happens inside `POST /sales` as a payment line with `mode
 | POST | `/expiry-register/{id}/return-to-supplier` | A — `{supplier_id, debit_note_ref, credit_expected?}`; the reference is required |
 | POST | `/expiry-register/{id}/record-credit` | A — `{amount}`, only after a return (`409 EXPIRY_NOT_RETURNED`) |
 
-## Reports (all **A**, all accept `date_from`/`date_to`, all support `?format=json|csv|xlsx`)
+## Reports (all **A**, all support `?format=json|csv|xlsx`; date ranges apply except for current snapshots)
 | Path | Report |
 |---|---|
 | `/reports/gst/outward-summary` | rate-wise taxable/CGST/SGST/IGST on sales, B2C vs B2B |
@@ -270,6 +271,8 @@ Credit-note redemption happens inside `POST /sales` as a payment line with `mode
 | `/reports/inventory/fast-moving?top=50` | units sold, turnover ratio, days of cover |
 | `/reports/inventory/slow-moving?threshold_units=` | below-threshold/zero movers, locked value |
 | `/reports/inventory/valuation` | batch-wise qty × cost and × MRP |
+| `/reports/inventory/item-value?item_type=MEDICINE&page=1&page_size=25&sort=name_asc&q=&supplier_id=&invoice_id=` | per-batch current stock at purchase cost; filter by item name, supplier, and supplier invoice; `format=xlsx` exports all matching batches |
+| `/reports/inventory/purchase-invoices?q=&selected_id=` | admin-only search of active store invoices for inventory attribution corrections |
 | `/reports/inventory/expiry-ageing` | expired / ≤30 / 31–60 / 61–90 / 91–180 buckets |
 | `/reports/profitability?group_by=medicine\|manufacturer\|month` | sale value − cost value, margin % |
 | `/reports/customers/top`, `/reports/doctors/top` | ranked lists |

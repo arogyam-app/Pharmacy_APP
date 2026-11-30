@@ -24,6 +24,10 @@ export function updateBatch(id, payload) {
   return client.patch(`/inventory/batches/${id}`, payload).then((r) => r.data)
 }
 
+export function updateInventoryValueBatch(id, payload) {
+  return client.patch(`/inventory/batches/${id}/value`, payload).then((r) => r.data)
+}
+
 /** Quantities move through the ledger, never by direct edit. */
 export function adjustBatch(id, qtyUnitsDelta, reason) {
   return client
